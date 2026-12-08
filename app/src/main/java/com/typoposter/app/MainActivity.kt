@@ -93,6 +93,8 @@ class MainActivity : FragmentActivity() {
                 onToggleLockRequested = ::requestToggleLock,
                 onUtilitiesClicked = viewModel::showUtilitiesSheet,
                 onUtilitiesDismissed = viewModel::hideUtilitiesSheet,
+                onSearchClicked = viewModel::showSearchSheet,
+                onSearchDismissed = viewModel::hideSearchSheet,
                 onToggleReminders = viewModel::setCountdownRemindersEnabled,
                 onExportBackupClicked = { requestExportBackup(uiState.notes.any { it.isLocked }) },
                 onRestoreBackupClicked = {

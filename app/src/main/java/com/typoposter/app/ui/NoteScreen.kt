@@ -92,6 +92,8 @@ fun NoteScreen(
     onToggleLockRequested: (String, Boolean) -> Unit = { _, _ -> },
     onUtilitiesClicked: () -> Unit = {},
     onUtilitiesDismissed: () -> Unit = {},
+    onSearchClicked: () -> Unit = {},
+    onSearchDismissed: () -> Unit = {},
     onToggleReminders: (Boolean) -> Unit = {},
     onExportBackupClicked: () -> Unit = {},
     onRestoreBackupClicked: () -> Unit = {},
@@ -527,14 +529,57 @@ fun NoteScreen(
 
             Spacer(modifier = Modifier.height(20.dp))
 
-            // ── Notes Switcher Tabs ─────────────────────
+            // ── Notes Switcher Tabs (with pinned leading Search pill) ──
             Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .horizontalScroll(rememberScrollState()),
+                modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(10.dp),
             ) {
+                val searchPillBg = if (theme.isDark) theme.surfaceVariant.copy(alpha = 0.55f)
+                else theme.surfaceVariant.copy(alpha = 0.75f)
+                val searchPillBorder = theme.textSecondary.copy(alpha = if (theme.isDark) 0.16f else 0.13f)
+
+                // Pinned minimal Search icon pill (42x40dp touch target)
+                Box(
+                    modifier = Modifier
+                        .size(width = 42.dp, height = 40.dp)
+                        .clip(RoundedCornerShape(20.dp))
+                        .clickable(
+                            indication = null,
+                            interactionSource = remember { MutableInteractionSource() },
+                            onClick = {
+                                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                onSearchClicked()
+                            },
+                        ),
+                    contentAlignment = Alignment.CenterStart,
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .height(28.dp)
+                            .width(36.dp)
+                            .clip(RoundedCornerShape(14.dp))
+                            .background(searchPillBg)
+                            .border(1.dp, searchPillBorder, RoundedCornerShape(14.dp)),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Icon(
+                            painter = painterResource(id = R.drawable.ic_search),
+                            contentDescription = "Search notes",
+                            tint = secondaryColor.value.copy(alpha = 0.85f),
+                            modifier = Modifier.size(14.dp),
+                        )
+                    }
+                }
+
+                Spacer(modifier = Modifier.width(6.dp))
+
+                Row(
+                    modifier = Modifier
+                        .weight(1f)
+                        .horizontalScroll(rememberScrollState()),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
                 uiState.notes.forEach { note ->
                     val isSelected = note.id == activeNote.id
                     val tabBg = if (isSelected) {
@@ -661,6 +706,7 @@ fun NoteScreen(
                         fontSize = 16.sp,
                         fontWeight = FontWeight.Light,
                     )
+                }
                 }
             }
 
@@ -1025,6 +1071,19 @@ fun NoteScreen(
                 onExportBackup = onExportBackupClicked,
                 onRestoreBackup = onRestoreBackupClicked,
                 onDismiss = onUtilitiesDismissed,
+            )
+        }
+
+        // ── Instant Search Sheet ────────────────────────
+        if (uiState.isSearchSheetVisible) {
+            SearchSheet(
+                notes = uiState.notes,
+                theme = theme,
+                onSelectNote = { noteId ->
+                    onSearchDismissed()
+                    onNoteSelected(noteId)
+                },
+                onDismiss = onSearchDismissed,
             )
         }
 

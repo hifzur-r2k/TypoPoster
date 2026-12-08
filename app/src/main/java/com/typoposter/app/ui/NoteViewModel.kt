@@ -45,6 +45,7 @@ data class NoteUiState(
     val pendingRestoreBackup: BackupPayload? = null,
     val statusBannerMessage: String? = null,
     val notificationPermissionTriggerCount: Int = 0,
+    val isSearchSheetVisible: Boolean = false,
 ) {
     val isCurrentNoteUnlocked: Boolean
         get() = !activeNote.isLocked || unlockedNoteIds.contains(activeNote.id)
@@ -518,6 +519,14 @@ class NoteViewModel(application: Application) : AndroidViewModel(application) {
 
     fun hideUtilitiesSheet() {
         _uiState.update { it.copy(isUtilitiesSheetVisible = false) }
+    }
+
+    fun showSearchSheet() {
+        _uiState.update { it.copy(isSearchSheetVisible = true) }
+    }
+
+    fun hideSearchSheet() {
+        _uiState.update { it.copy(isSearchSheetVisible = false) }
     }
 
     fun showScanSheet(autoLaunchCamera: Boolean = false) {
