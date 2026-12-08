@@ -15,6 +15,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -42,6 +43,14 @@ import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.isAltPressed
+import androidx.compose.ui.input.key.isCtrlPressed
+import androidx.compose.ui.input.key.isShiftPressed
+import androidx.compose.ui.input.key.key
+import androidx.compose.ui.input.key.onPreviewKeyEvent
+import androidx.compose.ui.input.key.type
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
@@ -51,6 +60,7 @@ import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.TextFieldValue
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
@@ -74,7 +84,11 @@ import com.typoposter.app.voice.VoiceToNoteEngine
 @Composable
 fun NoteScreen(
     uiState: NoteUiState,
-    onTextChanged: (String) -> Unit,
+    onTextChanged: (String, Int, Int, Boolean) -> Unit,
+    onSelectionChanged: (Int, Int) -> Unit = { _, _ -> },
+    onUndoClicked: () -> Unit = {},
+    onRedoClicked: () -> Unit = {},
+    onConsumeEditorSnapshot: () -> Unit = {},
     onNoteSelected: (String) -> Unit,
     onCreateNewNote: () -> Unit,
     onDeleteNote: () -> Unit,
@@ -147,9 +161,13 @@ fun NoteScreen(
 
     LaunchedEffect(activeNote.content) {
         // Prevent typing echo: only update if activeNote.content changed externally,
-        // and user is NOT actively typing/deleting (protects against delayed DataStore echoes)
+        // and user is NOT actively typing/deleting or in IME composition (protects against delayed DataStore echoes)
         val isActivelyEditing = (System.currentTimeMillis() - lastLocalEditTime) < 600L
-        if (!isActivelyEditing && activeNote.content != lastEmittedText && activeNote.content != textFieldValue.text) {
+        if (!isActivelyEditing &&
+            textFieldValue.composition == null &&
+            activeNote.content != lastEmittedText &&
+            activeNote.content != textFieldValue.text
+        ) {
             lastEmittedText = activeNote.content
             val newCursor = activeNote.content.length
             textFieldValue = TextFieldValue(
@@ -157,6 +175,22 @@ fun NoteScreen(
                 selection = TextRange(newCursor)
             )
         }
+    }
+
+    LaunchedEffect(uiState.pendingEditorSnapshot?.nonce) {
+        val event = uiState.pendingEditorSnapshot ?: return@LaunchedEffect
+        if (event.noteId == activeNote.id) {
+            lastLocalEditTime = System.currentTimeMillis()
+            lastEmittedText = event.snapshot.text
+            val safeStart = event.snapshot.selectionStart.coerceIn(0, event.snapshot.text.length)
+            val safeEnd = event.snapshot.selectionEnd.coerceIn(0, event.snapshot.text.length)
+            textFieldValue = TextFieldValue(
+                text = event.snapshot.text,
+                selection = TextRange(safeStart, safeEnd),
+                composition = null,
+            )
+        }
+        onConsumeEditorSnapshot()
     }
 
     // Inline Smart Calculator suggestion derived from current text and cursor
@@ -235,7 +269,7 @@ fun NoteScreen(
                     lastLocalEditTime = System.currentTimeMillis()
                     textFieldValue = updated
                     lastEmittedText = updated.text
-                    onTextChanged(updated.text)
+                    onTextChanged(updated.text, updated.selection.start, updated.selection.end, true)
                 }
             }
         } catch (t: Throwable) {
@@ -328,7 +362,7 @@ fun NoteScreen(
             lastLocalEditTime = System.currentTimeMillis()
             textFieldValue = updated
             lastEmittedText = updated.text
-            onTextChanged(updated.text)
+            onTextChanged(updated.text, updated.selection.start, updated.selection.end, true)
             speechState = SpeechState.Idle
         }
     }
@@ -710,40 +744,116 @@ fun NoteScreen(
                 }
             }
 
-            Spacer(modifier = Modifier.height(24.dp))
+            Spacer(modifier = Modifier.height(14.dp))
 
-            // ── Accent Bar & Title ──────────────────────
+            // ── Accent Bar, Title & Per-Page Undo/Redo ──
             Row(
+                modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
             ) {
-                Box(
-                    modifier = Modifier
-                        .width(32.dp)
-                        .height(3.dp)
-                        .clip(RoundedCornerShape(2.dp))
-                        .background(accentColor.value),
-                )
-
-                Text(
-                    text = activeNote.title,
-                    color = secondaryColor.value.copy(alpha = 0.6f),
-                    fontSize = 12.sp,
-                    fontFamily = theme.headerFont,
-                    modifier = Modifier.clickable(onClick = onShowRenameDialog)
-                )
-
-                if (activeNote.isLocked) {
-                    Icon(
-                        painter = painterResource(id = R.drawable.ic_lock),
-                        contentDescription = "Private Note",
-                        tint = accentColor.value,
-                        modifier = Modifier.size(11.dp)
+                Row(
+                    modifier = Modifier.weight(1f),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .width(32.dp)
+                            .height(3.dp)
+                            .clip(RoundedCornerShape(2.dp))
+                            .background(accentColor.value),
                     )
+
+                    Text(
+                        text = activeNote.title,
+                        color = secondaryColor.value.copy(alpha = 0.6f),
+                        fontSize = 12.sp,
+                        fontFamily = theme.headerFont,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier
+                            .weight(1f, fill = false)
+                            .clickable(onClick = onShowRenameDialog)
+                    )
+
+                    if (activeNote.isLocked) {
+                        Icon(
+                            painter = painterResource(id = R.drawable.ic_lock),
+                            contentDescription = "Private Note",
+                            tint = accentColor.value,
+                            modifier = Modifier.size(11.dp)
+                        )
+                    }
+                }
+
+                // Biometric Lock Guard: hide Undo/Redo while active note is locked
+                if (uiState.isCurrentNoteUnlocked) {
+                    val undoAlpha by animateFloatAsState(
+                        targetValue = if (uiState.canUndo) 0.78f else 0.25f,
+                        animationSpec = tween(150),
+                        label = "undoAlpha",
+                    )
+                    val redoAlpha by animateFloatAsState(
+                        targetValue = if (uiState.canRedo) 0.78f else 0.25f,
+                        animationSpec = tween(150),
+                        label = "redoAlpha",
+                    )
+
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(2.dp),
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(40.dp)
+                                .clip(CircleShape)
+                                .clickable(
+                                    enabled = uiState.canUndo,
+                                    indication = null,
+                                    interactionSource = remember { MutableInteractionSource() },
+                                    onClick = {
+                                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                        onUndoClicked()
+                                    },
+                                ),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Icon(
+                                painter = painterResource(id = R.drawable.ic_undo),
+                                contentDescription = "Undo",
+                                tint = secondaryColor.value.copy(alpha = undoAlpha),
+                                modifier = Modifier.size(16.dp),
+                            )
+                        }
+
+                        Box(
+                            modifier = Modifier
+                                .size(40.dp)
+                                .clip(CircleShape)
+                                .clickable(
+                                    enabled = uiState.canRedo,
+                                    indication = null,
+                                    interactionSource = remember { MutableInteractionSource() },
+                                    onClick = {
+                                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                        onRedoClicked()
+                                    },
+                                ),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Icon(
+                                painter = painterResource(id = R.drawable.ic_redo),
+                                contentDescription = "Redo",
+                                tint = secondaryColor.value.copy(alpha = redoAlpha),
+                                modifier = Modifier.size(16.dp),
+                            )
+                        }
+                    }
                 }
             }
 
-            Spacer(modifier = Modifier.height(20.dp))
+            Spacer(modifier = Modifier.height(10.dp))
 
             // ── Text Editor ─────────────────────────────
             Box(
@@ -778,12 +888,53 @@ fun NoteScreen(
                             textFieldValue = newValue
                             if (newValue.text != lastEmittedText) {
                                 lastEmittedText = newValue.text
-                                onTextChanged(newValue.text)
+                                onTextChanged(
+                                    newValue.text,
+                                    newValue.selection.start,
+                                    newValue.selection.end,
+                                    false,
+                                )
+                            } else {
+                                onSelectionChanged(newValue.selection.start, newValue.selection.end)
                             }
                         },
                         modifier = Modifier
                             .fillMaxSize()
-                            .focusRequester(focusRequester),
+                            .focusRequester(focusRequester)
+                            .onPreviewKeyEvent { keyEvent ->
+                                if (keyEvent.type == KeyEventType.KeyDown &&
+                                    keyEvent.isCtrlPressed &&
+                                    !keyEvent.isAltPressed &&
+                                    uiState.isCurrentNoteUnlocked
+                                ) {
+                                    when {
+                                        keyEvent.key == Key.Z && keyEvent.isShiftPressed -> {
+                                            if (uiState.canRedo) {
+                                                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                                onRedoClicked()
+                                            }
+                                            true
+                                        }
+                                        keyEvent.key == Key.Z -> {
+                                            if (uiState.canUndo) {
+                                                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                                onUndoClicked()
+                                            }
+                                            true
+                                        }
+                                        keyEvent.key == Key.Y -> {
+                                            if (uiState.canRedo) {
+                                                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                                onRedoClicked()
+                                            }
+                                            true
+                                        }
+                                        else -> false
+                                    }
+                                } else {
+                                    false
+                                }
+                            },
                         visualTransformation = remember(theme) {
                             RichTextVisualTransformation(theme)
                         },
@@ -825,7 +976,7 @@ fun NoteScreen(
                                 lastLocalEditTime = System.currentTimeMillis()
                                 textFieldValue = updated
                                 lastEmittedText = updated.text
-                                onTextChanged(updated.text)
+                                onTextChanged(updated.text, updated.selection.start, updated.selection.end, true)
                             }
                         )
                     }
@@ -881,14 +1032,14 @@ fun NoteScreen(
                     lastLocalEditTime = System.currentTimeMillis()
                     textFieldValue = updated
                     lastEmittedText = updated.text
-                    onTextChanged(updated.text)
+                    onTextChanged(updated.text, updated.selection.start, updated.selection.end, true)
                 },
                 onClearFormat = {
                     val updated = TextFormatHelper.clearFormatting(textFieldValue)
                     lastLocalEditTime = System.currentTimeMillis()
                     textFieldValue = updated
                     lastEmittedText = updated.text
-                    onTextChanged(updated.text)
+                    onTextChanged(updated.text, updated.selection.start, updated.selection.end, true)
                 },
                 onToggleLock = {
                     onToggleLockRequested(activeNote.id, !activeNote.isLocked)

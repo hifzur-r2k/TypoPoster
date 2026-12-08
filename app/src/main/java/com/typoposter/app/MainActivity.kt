@@ -70,6 +70,10 @@ class MainActivity : FragmentActivity() {
             NoteScreen(
                 uiState = uiState,
                 onTextChanged = viewModel::updateNoteText,
+                onSelectionChanged = viewModel::updateSelection,
+                onUndoClicked = viewModel::undoActiveNote,
+                onRedoClicked = viewModel::redoActiveNote,
+                onConsumeEditorSnapshot = viewModel::consumeEditorSnapshot,
                 onNoteSelected = { noteId ->
                     viewModel.selectNoteById(noteId)
                     val target = uiState.notes.firstOrNull { it.id == noteId }

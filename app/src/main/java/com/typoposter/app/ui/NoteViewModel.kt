@@ -15,7 +15,9 @@ import com.typoposter.app.data.BackupParseResult
 import com.typoposter.app.data.BackupPayload
 import com.typoposter.app.data.Note
 import com.typoposter.app.data.NoteStore
+import com.typoposter.app.data.NoteUndoManager
 import com.typoposter.app.data.RestoreMode
+import com.typoposter.app.data.TextSnapshot
 import com.typoposter.app.date.CountdownReminderCalculator
 import com.typoposter.app.notifications.CountdownScheduler
 import com.typoposter.app.theme.PosterTheme
@@ -29,6 +31,12 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.*
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+
+data class EditorSnapshotEvent(
+    val nonce: Long,
+    val noteId: String,
+    val snapshot: TextSnapshot,
+)
 
 data class NoteUiState(
     val notes: List<Note> = emptyList(),
@@ -46,6 +54,9 @@ data class NoteUiState(
     val statusBannerMessage: String? = null,
     val notificationPermissionTriggerCount: Int = 0,
     val isSearchSheetVisible: Boolean = false,
+    val canUndo: Boolean = false,
+    val canRedo: Boolean = false,
+    val pendingEditorSnapshot: EditorSnapshotEvent? = null,
 ) {
     val isCurrentNoteUnlocked: Boolean
         get() = !activeNote.isLocked || unlockedNoteIds.contains(activeNote.id)
@@ -58,6 +69,8 @@ class NoteViewModel(application: Application) : AndroidViewModel(application) {
     private val _uiState = MutableStateFlow(NoteUiState())
     val uiState: StateFlow<NoteUiState> = _uiState.asStateFlow()
 
+    private val undoManager = NoteUndoManager()
+    private var snapshotEventCounter = 0L
     private var hasSyncedRemindersOnInit = false
     private var promptedPermissionOnCountdownSave = false
 
@@ -96,6 +109,9 @@ class NoteViewModel(application: Application) : AndroidViewModel(application) {
                     val updatedNotesList = notesList.map { note ->
                         if (note.id == resolvedActive.id) resolvedActive else note
                     }
+                    updatedNotesList.forEach { note ->
+                        undoManager.ensureInitialized(note.id, note.content)
+                    }
                     val reminderCount = CountdownScheduler.countSchedulableNotes(
                         notes = updatedNotesList,
                         remindersEnabled = remindersEnabled,
@@ -106,6 +122,8 @@ class NoteViewModel(application: Application) : AndroidViewModel(application) {
                         theme = ThemeEngine.getTheme(resolvedActive.themeIndex),
                         countdownRemindersEnabled = remindersEnabled,
                         scheduledReminderCount = reminderCount,
+                        canUndo = undoManager.canUndo(resolvedActive.id),
+                        canRedo = undoManager.canRedo(resolvedActive.id),
                     )
                 }
             }
@@ -154,8 +172,23 @@ class NoteViewModel(application: Application) : AndroidViewModel(application) {
 
     private var saveTextJob: Job? = null
 
-    fun updateNoteText(text: String) {
-        val current = _uiState.value.activeNote.copy(
+    fun updateNoteText(
+        text: String,
+        selectionStart: Int = text.length,
+        selectionEnd: Int = text.length,
+        forceDiscrete: Boolean = false,
+    ) {
+        val activeBefore = _uiState.value.activeNote
+        undoManager.ensureInitialized(activeBefore.id, activeBefore.content)
+        undoManager.recordEdit(
+            noteId = activeBefore.id,
+            newText = text,
+            selectionStart = selectionStart,
+            selectionEnd = selectionEnd,
+            forceDiscrete = forceDiscrete,
+        )
+
+        val current = activeBefore.copy(
             content = text,
             updatedAt = System.currentTimeMillis()
         )
@@ -170,6 +203,8 @@ class NoteViewModel(application: Application) : AndroidViewModel(application) {
                 activeNote = current,
                 notes = updatedNotes,
                 scheduledReminderCount = reminderCount,
+                canUndo = undoManager.canUndo(current.id),
+                canRedo = undoManager.canRedo(current.id),
             )
         }
 
@@ -191,6 +226,73 @@ class NoteViewModel(application: Application) : AndroidViewModel(application) {
                     it.copy(notificationPermissionTriggerCount = it.notificationPermissionTriggerCount + 1)
                 }
             }
+        }
+    }
+
+    fun updateSelection(selectionStart: Int, selectionEnd: Int) {
+        val active = _uiState.value.activeNote
+        undoManager.ensureInitialized(active.id, active.content)
+        undoManager.recordEdit(
+            noteId = active.id,
+            newText = active.content,
+            selectionStart = selectionStart,
+            selectionEnd = selectionEnd,
+        )
+    }
+
+    fun undoActiveNote() {
+        val state = _uiState.value
+        if (!state.isCurrentNoteUnlocked) return
+        val noteId = state.activeNote.id
+        val snapshot = undoManager.undo(noteId) ?: return
+        applyUndoRedoSnapshot(snapshot)
+    }
+
+    fun redoActiveNote() {
+        val state = _uiState.value
+        if (!state.isCurrentNoteUnlocked) return
+        val noteId = state.activeNote.id
+        val snapshot = undoManager.redo(noteId) ?: return
+        applyUndoRedoSnapshot(snapshot)
+    }
+
+    fun consumeEditorSnapshot() {
+        _uiState.update { it.copy(pendingEditorSnapshot = null) }
+    }
+
+    private fun applyUndoRedoSnapshot(snapshot: TextSnapshot) {
+        val state = _uiState.value
+        val current = state.activeNote.copy(
+            content = snapshot.text,
+            updatedAt = System.currentTimeMillis(),
+        )
+        val nonce = ++snapshotEventCounter
+
+        _uiState.update { cur ->
+            val updatedNotes = cur.notes.map { if (it.id == current.id) current else it }
+            val reminderCount = CountdownScheduler.countSchedulableNotes(
+                notes = updatedNotes,
+                remindersEnabled = cur.countdownRemindersEnabled,
+            )
+            cur.copy(
+                activeNote = current,
+                notes = updatedNotes,
+                scheduledReminderCount = reminderCount,
+                canUndo = undoManager.canUndo(current.id),
+                canRedo = undoManager.canRedo(current.id),
+                pendingEditorSnapshot = EditorSnapshotEvent(nonce, current.id, snapshot),
+            )
+        }
+
+        saveTextJob?.cancel()
+        saveTextJob = viewModelScope.launch {
+            store.saveNote(current)
+            NoteWidget.updateWidgetForNote(getApplication(), current)
+            CountdownScheduler.scheduleForNote(
+                context = getApplication(),
+                note = current,
+                remindersEnabled = _uiState.value.countdownRemindersEnabled,
+            )
         }
     }
 
@@ -222,6 +324,7 @@ class NoteViewModel(application: Application) : AndroidViewModel(application) {
 
     fun deleteActiveNote() {
         val noteToDelete = _uiState.value.activeNote.id
+        undoManager.clearNote(noteToDelete)
         viewModelScope.launch {
             store.deleteNote(noteToDelete)
             CountdownScheduler.cancelForNote(getApplication(), noteToDelete)
@@ -296,8 +399,15 @@ class NoteViewModel(application: Application) : AndroidViewModel(application) {
                         content = text,
                         updatedAt = System.currentTimeMillis()
                     )
+                    undoManager.ensureInitialized(updated.id, updated.content)
                     store.saveNote(updated)
-                    _uiState.update { it.copy(activeNote = updated) }
+                    _uiState.update {
+                        it.copy(
+                            activeNote = updated,
+                            canUndo = undoManager.canUndo(updated.id),
+                            canRedo = undoManager.canRedo(updated.id),
+                        )
+                    }
                     NoteWidget.updateWidgetForNote(getApplication(), updated)
                     CountdownScheduler.scheduleForNote(getApplication(), updated, remindersEnabled)
                     maybePromptNotificationPermission(updated, remindersEnabled)
@@ -306,11 +416,26 @@ class NoteViewModel(application: Application) : AndroidViewModel(application) {
                     }
                 }
                 ScanApplyMode.REPLACE -> {
-                    val current = _uiState.value.activeNote.copy(
+                    val activeBefore = _uiState.value.activeNote
+                    undoManager.ensureInitialized(activeBefore.id, activeBefore.content)
+                    undoManager.recordEdit(
+                        noteId = activeBefore.id,
+                        newText = text,
+                        selectionStart = text.length,
+                        selectionEnd = text.length,
+                        forceDiscrete = true,
+                    )
+                    val current = activeBefore.copy(
                         content = text,
                         updatedAt = System.currentTimeMillis()
                     )
-                    _uiState.update { it.copy(activeNote = current) }
+                    _uiState.update {
+                        it.copy(
+                            activeNote = current,
+                            canUndo = undoManager.canUndo(current.id),
+                            canRedo = undoManager.canRedo(current.id),
+                        )
+                    }
                     store.saveNote(current)
                     NoteWidget.updateWidgetForNote(getApplication(), current)
                     CountdownScheduler.scheduleForNote(getApplication(), current, remindersEnabled)
@@ -320,13 +445,28 @@ class NoteViewModel(application: Application) : AndroidViewModel(application) {
                     }
                 }
                 ScanApplyMode.APPEND -> {
-                    val curText = _uiState.value.activeNote.content
+                    val activeBefore = _uiState.value.activeNote
+                    val curText = activeBefore.content
                     val combined = if (curText.isBlank()) text else "$curText\n\n$text"
-                    val current = _uiState.value.activeNote.copy(
+                    undoManager.ensureInitialized(activeBefore.id, curText)
+                    undoManager.recordEdit(
+                        noteId = activeBefore.id,
+                        newText = combined,
+                        selectionStart = combined.length,
+                        selectionEnd = combined.length,
+                        forceDiscrete = true,
+                    )
+                    val current = activeBefore.copy(
                         content = combined,
                         updatedAt = System.currentTimeMillis()
                     )
-                    _uiState.update { it.copy(activeNote = current) }
+                    _uiState.update {
+                        it.copy(
+                            activeNote = current,
+                            canUndo = undoManager.canUndo(current.id),
+                            canRedo = undoManager.canRedo(current.id),
+                        )
+                    }
                     store.saveNote(current)
                     NoteWidget.updateWidgetForNote(getApplication(), current)
                     CountdownScheduler.scheduleForNote(getApplication(), current, remindersEnabled)
@@ -466,6 +606,8 @@ class NoteViewModel(application: Application) : AndroidViewModel(application) {
                 }
                 RestoreMode.REPLACE_ALL -> {
                     saveTextJob?.cancel()
+                    undoManager.clearAll()
+                    payload.notes.forEach { undoManager.ensureInitialized(it.id, it.content) }
                     val existingIds = store.notes.first().map { it.id }
                     existingIds.forEach { CountdownScheduler.cancelForNote(app, it) }
 
@@ -486,6 +628,8 @@ class NoteViewModel(application: Application) : AndroidViewModel(application) {
                                 payload.notes,
                                 payload.countdownRemindersEnabled,
                             ),
+                            canUndo = false,
+                            canRedo = false,
                         )
                     }
                     store.replaceAllNotes(
