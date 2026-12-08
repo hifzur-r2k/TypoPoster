@@ -5,21 +5,30 @@ import android.app.PendingIntent
 import android.appwidget.AppWidgetManager
 import android.content.ComponentName
 import android.content.Intent
+import android.net.Uri
 import android.widget.Toast
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.typoposter.app.TypoPosterApp
+import com.typoposter.app.data.BackupManager
+import com.typoposter.app.data.BackupParseResult
+import com.typoposter.app.data.BackupPayload
 import com.typoposter.app.data.Note
 import com.typoposter.app.data.NoteStore
+import com.typoposter.app.data.RestoreMode
+import com.typoposter.app.date.CountdownReminderCalculator
+import com.typoposter.app.notifications.CountdownScheduler
 import com.typoposter.app.theme.PosterTheme
 import com.typoposter.app.theme.ThemeEngine
 import com.typoposter.app.widget.NoteWidget
 import com.typoposter.app.widget.NoteWidgetReceiver
 import com.typoposter.app.widget.PinWidgetReceiver
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.*
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 data class NoteUiState(
     val notes: List<Note> = emptyList(),
@@ -30,6 +39,12 @@ data class NoteUiState(
     val isScanSheetVisible: Boolean = false,
     val autoLaunchCameraOnScan: Boolean = false,
     val unlockedNoteIds: Set<String> = emptySet(),
+    val isUtilitiesSheetVisible: Boolean = false,
+    val countdownRemindersEnabled: Boolean = true,
+    val scheduledReminderCount: Int = 0,
+    val pendingRestoreBackup: BackupPayload? = null,
+    val statusBannerMessage: String? = null,
+    val notificationPermissionTriggerCount: Int = 0,
 ) {
     val isCurrentNoteUnlocked: Boolean
         get() = !activeNote.isLocked || unlockedNoteIds.contains(activeNote.id)
@@ -42,32 +57,56 @@ class NoteViewModel(application: Application) : AndroidViewModel(application) {
     private val _uiState = MutableStateFlow(NoteUiState())
     val uiState: StateFlow<NoteUiState> = _uiState.asStateFlow()
 
+    private var hasSyncedRemindersOnInit = false
+    private var promptedPermissionOnCountdownSave = false
+
     init {
         viewModelScope.launch {
-            combine(store.notes, store.activeNoteId) { notesList, activeId ->
-                val active = notesList.firstOrNull { it.id == activeId }
-                    ?: notesList.firstOrNull()
-                    ?: Note()
-                val currentActive = _uiState.value.activeNote
-                val resolvedActive = if (active.id == currentActive.id && currentActive.updatedAt >= active.updatedAt) {
-                    currentActive.copy(
-                        title = active.title,
-                        themeIndex = active.themeIndex,
-                        isLocked = active.isLocked
+            combine(
+                store.notes,
+                store.activeNoteId,
+                store.countdownRemindersEnabled,
+            ) { notesList, activeId, remindersEnabled ->
+                Triple(notesList, activeId, remindersEnabled)
+            }.collect { (notesList, activeId, remindersEnabled) ->
+                if (!hasSyncedRemindersOnInit) {
+                    hasSyncedRemindersOnInit = true
+                    CountdownScheduler.syncAll(getApplication(), notesList, remindersEnabled)
+                }
+
+                _uiState.update { state ->
+                    val active = notesList.firstOrNull { it.id == activeId }
+                        ?: notesList.firstOrNull()
+                        ?: Note()
+                    val currentActive = state.activeNote
+                    val resolvedActive = if (
+                        saveTextJob?.isActive == true &&
+                        active.id == currentActive.id &&
+                        currentActive.updatedAt >= active.updatedAt
+                    ) {
+                        currentActive.copy(
+                            title = active.title,
+                            themeIndex = active.themeIndex,
+                            isLocked = active.isLocked,
+                        )
+                    } else {
+                        active
+                    }
+                    val updatedNotesList = notesList.map { note ->
+                        if (note.id == resolvedActive.id) resolvedActive else note
+                    }
+                    val reminderCount = CountdownScheduler.countSchedulableNotes(
+                        notes = updatedNotesList,
+                        remindersEnabled = remindersEnabled,
                     )
-                } else {
-                    active
+                    state.copy(
+                        notes = updatedNotesList,
+                        activeNote = resolvedActive,
+                        theme = ThemeEngine.getTheme(resolvedActive.themeIndex),
+                        countdownRemindersEnabled = remindersEnabled,
+                        scheduledReminderCount = reminderCount,
+                    )
                 }
-                val updatedNotesList = notesList.map { note ->
-                    if (note.id == resolvedActive.id) resolvedActive else note
-                }
-                _uiState.value.copy(
-                    notes = updatedNotesList,
-                    activeNote = resolvedActive,
-                    theme = ThemeEngine.getTheme(resolvedActive.themeIndex),
-                )
-            }.collect { state ->
-                _uiState.value = state
             }
         }
     }
@@ -104,6 +143,11 @@ class NoteViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             store.saveNote(updated)
             NoteWidget.updateWidgetForNote(getApplication(), updated)
+            CountdownScheduler.scheduleForNote(
+                context = getApplication(),
+                note = updated,
+                remindersEnabled = _uiState.value.countdownRemindersEnabled,
+            )
         }
     }
 
@@ -117,16 +161,35 @@ class NoteViewModel(application: Application) : AndroidViewModel(application) {
         // Instant in-memory state update for 0ms editing latency
         _uiState.update { state ->
             val updatedNotes = state.notes.map { if (it.id == current.id) current else it }
-            state.copy(activeNote = current, notes = updatedNotes)
+            val reminderCount = CountdownScheduler.countSchedulableNotes(
+                notes = updatedNotes,
+                remindersEnabled = state.countdownRemindersEnabled,
+            )
+            state.copy(
+                activeNote = current,
+                notes = updatedNotes,
+                scheduledReminderCount = reminderCount,
+            )
         }
 
-        // Debounce disk persistence and widget broadcast by 350ms
+        // Debounce disk persistence, widget broadcast, and reminder scheduling by 350ms
         // so rapid typing or holding down backspace runs at full 120Hz without I/O stutter
         saveTextJob?.cancel()
         saveTextJob = viewModelScope.launch {
             delay(350L)
             store.saveNote(current)
             NoteWidget.updateWidgetForNote(getApplication(), current)
+            val remindersEnabled = _uiState.value.countdownRemindersEnabled
+            CountdownScheduler.scheduleForNote(getApplication(), current, remindersEnabled)
+            if (remindersEnabled &&
+                !promptedPermissionOnCountdownSave &&
+                CountdownReminderCalculator.computeNextReminder(current.content) != null
+            ) {
+                promptedPermissionOnCountdownSave = true
+                _uiState.update {
+                    it.copy(notificationPermissionTriggerCount = it.notificationPermissionTriggerCount + 1)
+                }
+            }
         }
     }
 
@@ -160,6 +223,7 @@ class NoteViewModel(application: Application) : AndroidViewModel(application) {
         val noteToDelete = _uiState.value.activeNote.id
         viewModelScope.launch {
             store.deleteNote(noteToDelete)
+            CountdownScheduler.cancelForNote(getApplication(), noteToDelete)
         }
     }
 
@@ -175,6 +239,11 @@ class NoteViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             store.saveNote(current)
             NoteWidget.updateWidgetForNote(getApplication(), current)
+            CountdownScheduler.scheduleForNote(
+                context = getApplication(),
+                note = current,
+                remindersEnabled = _uiState.value.countdownRemindersEnabled,
+            )
         }
     }
 
@@ -213,6 +282,7 @@ class NoteViewModel(application: Application) : AndroidViewModel(application) {
     fun applyScannedText(text: String, mode: ScanApplyMode, pinToWidget: Boolean = false) {
         if (text.isBlank()) return
         viewModelScope.launch {
+            val remindersEnabled = _uiState.value.countdownRemindersEnabled
             when (mode) {
                 ScanApplyMode.NEW_NOTE -> {
                     val firstLine = text.lineSequence()
@@ -228,6 +298,8 @@ class NoteViewModel(application: Application) : AndroidViewModel(application) {
                     store.saveNote(updated)
                     _uiState.update { it.copy(activeNote = updated) }
                     NoteWidget.updateWidgetForNote(getApplication(), updated)
+                    CountdownScheduler.scheduleForNote(getApplication(), updated, remindersEnabled)
+                    maybePromptNotificationPermission(updated, remindersEnabled)
                     if (pinToWidget) {
                         pinNote(updated)
                     }
@@ -240,6 +312,8 @@ class NoteViewModel(application: Application) : AndroidViewModel(application) {
                     _uiState.update { it.copy(activeNote = current) }
                     store.saveNote(current)
                     NoteWidget.updateWidgetForNote(getApplication(), current)
+                    CountdownScheduler.scheduleForNote(getApplication(), current, remindersEnabled)
+                    maybePromptNotificationPermission(current, remindersEnabled)
                     if (pinToWidget) {
                         pinNote(current)
                     }
@@ -254,12 +328,196 @@ class NoteViewModel(application: Application) : AndroidViewModel(application) {
                     _uiState.update { it.copy(activeNote = current) }
                     store.saveNote(current)
                     NoteWidget.updateWidgetForNote(getApplication(), current)
+                    CountdownScheduler.scheduleForNote(getApplication(), current, remindersEnabled)
+                    maybePromptNotificationPermission(current, remindersEnabled)
                     if (pinToWidget) {
                         pinNote(current)
                     }
                 }
             }
         }
+    }
+
+    private fun maybePromptNotificationPermission(note: Note, remindersEnabled: Boolean) {
+        if (remindersEnabled &&
+            !promptedPermissionOnCountdownSave &&
+            CountdownReminderCalculator.computeNextReminder(note.content) != null
+        ) {
+            promptedPermissionOnCountdownSave = true
+            _uiState.update {
+                it.copy(notificationPermissionTriggerCount = it.notificationPermissionTriggerCount + 1)
+            }
+        }
+    }
+
+    // ── Countdown Reminders Toggle ──────────────────────────
+
+    fun setCountdownRemindersEnabled(enabled: Boolean) {
+        val notes = _uiState.value.notes
+        val reminderCount = CountdownScheduler.countSchedulableNotes(notes, enabled)
+        _uiState.update { state ->
+            state.copy(
+                countdownRemindersEnabled = enabled,
+                scheduledReminderCount = reminderCount,
+                notificationPermissionTriggerCount = if (enabled) {
+                    state.notificationPermissionTriggerCount + 1
+                } else {
+                    state.notificationPermissionTriggerCount
+                },
+            )
+        }
+        viewModelScope.launch {
+            store.setCountdownRemindersEnabled(enabled)
+            CountdownScheduler.syncAll(getApplication(), notes, enabled)
+        }
+    }
+
+    fun onNotificationPermissionResult(granted: Boolean) {
+        if (granted) {
+            val state = _uiState.value
+            CountdownScheduler.syncAll(getApplication(), state.notes, state.countdownRemindersEnabled)
+        } else {
+            showStatusBanner("Enable notifications in Android Settings for deadline alerts")
+        }
+    }
+
+    // ── Offline Local Backup & Restore (.json) ──────────────
+
+    fun exportBackupToUri(uri: Uri) {
+        val snapshot = _uiState.value
+        viewModelScope.launch {
+            try {
+                val json = BackupManager.exportToJson(
+                    notes = snapshot.notes,
+                    activeNoteId = snapshot.activeNote.id,
+                    activeThemeIndex = snapshot.activeNote.themeIndex,
+                    countdownRemindersEnabled = snapshot.countdownRemindersEnabled,
+                )
+                withContext(Dispatchers.IO) {
+                    val outputStream = getApplication<Application>().contentResolver.openOutputStream(uri)
+                        ?: throw IllegalStateException("Cannot open output stream")
+                    outputStream.bufferedWriter(Charsets.UTF_8).use { writer ->
+                        writer.write(json)
+                    }
+                }
+                val count = snapshot.notes.size
+                _uiState.update {
+                    it.copy(
+                        isUtilitiesSheetVisible = false,
+                        statusBannerMessage = "Exported $count note${if (count == 1) "" else "s"} to backup",
+                    )
+                }
+            } catch (_: Exception) {
+                showStatusBanner("Export failed: unable to write backup file")
+            }
+        }
+    }
+
+    fun inspectBackupUri(uri: Uri) {
+        viewModelScope.launch {
+            try {
+                val raw = withContext(Dispatchers.IO) {
+                    val inputStream = getApplication<Application>().contentResolver.openInputStream(uri)
+                        ?: throw IllegalStateException("Cannot open input stream")
+                    inputStream.bufferedReader(Charsets.UTF_8).use { reader ->
+                        reader.readText()
+                    }
+                }
+                when (val result = BackupManager.parseBackupJson(raw)) {
+                    is BackupParseResult.Success -> {
+                        _uiState.update {
+                            it.copy(
+                                isUtilitiesSheetVisible = false,
+                                pendingRestoreBackup = result.payload,
+                            )
+                        }
+                    }
+                    is BackupParseResult.Error -> {
+                        showStatusBanner(result.message)
+                    }
+                }
+            } catch (_: Exception) {
+                showStatusBanner("Restore failed: unable to read selected file")
+            }
+        }
+    }
+
+    fun confirmRestoreBackup(mode: RestoreMode) {
+        val payload = _uiState.value.pendingRestoreBackup ?: return
+        _uiState.update { it.copy(pendingRestoreBackup = null) }
+
+        viewModelScope.launch {
+            val app = getApplication<Application>()
+            when (mode) {
+                RestoreMode.MERGE -> {
+                    val existing = store.notes.first()
+                    val mergeResult = BackupManager.mergeNotes(existing, payload.notes)
+                    store.saveAllNotes(mergeResult.notes)
+                    val remindersEnabled = _uiState.value.countdownRemindersEnabled
+                    NoteWidget.updateAllWidgets(app)
+                    CountdownScheduler.syncAll(app, mergeResult.notes, remindersEnabled)
+                    val msg = if (mergeResult.addedCount == 0) {
+                        "Backup merged • all notes already present"
+                    } else {
+                        "Restored ${mergeResult.addedCount} new note${if (mergeResult.addedCount == 1) "" else "s"} (merged)"
+                    }
+                    showStatusBanner(msg)
+                }
+                RestoreMode.REPLACE_ALL -> {
+                    saveTextJob?.cancel()
+                    val existingIds = store.notes.first().map { it.id }
+                    existingIds.forEach { CountdownScheduler.cancelForNote(app, it) }
+
+                    val resolvedActive = if (payload.activeNoteId != null) {
+                        payload.notes.firstOrNull { it.id == payload.activeNoteId }
+                    } else {
+                        null
+                    } ?: payload.notes.first()
+
+                    _uiState.update { state ->
+                        state.copy(
+                            notes = payload.notes,
+                            activeNote = resolvedActive,
+                            theme = ThemeEngine.getTheme(resolvedActive.themeIndex),
+                            unlockedNoteIds = emptySet(),
+                            countdownRemindersEnabled = payload.countdownRemindersEnabled,
+                            scheduledReminderCount = CountdownScheduler.countSchedulableNotes(
+                                payload.notes,
+                                payload.countdownRemindersEnabled,
+                            ),
+                        )
+                    }
+                    store.replaceAllNotes(
+                        newNotes = payload.notes,
+                        newActiveNoteId = resolvedActive.id,
+                        remindersEnabled = payload.countdownRemindersEnabled,
+                    )
+                    NoteWidget.updateAllWidgets(app)
+                    CountdownScheduler.syncAll(app, payload.notes, payload.countdownRemindersEnabled)
+                    showStatusBanner("Restored ${payload.notes.size} note${if (payload.notes.size == 1) "" else "s"} (replaced all)")
+                }
+            }
+        }
+    }
+
+    fun dismissRestoreDialog() {
+        _uiState.update { it.copy(pendingRestoreBackup = null) }
+    }
+
+    fun showStatusBanner(message: String) {
+        _uiState.update { it.copy(statusBannerMessage = message) }
+    }
+
+    fun clearStatusBanner() {
+        _uiState.update { it.copy(statusBannerMessage = null) }
+    }
+
+    fun showUtilitiesSheet() {
+        _uiState.update { it.copy(isUtilitiesSheetVisible = true) }
+    }
+
+    fun hideUtilitiesSheet() {
+        _uiState.update { it.copy(isUtilitiesSheetVisible = false) }
     }
 
     fun showScanSheet(autoLaunchCamera: Boolean = false) {

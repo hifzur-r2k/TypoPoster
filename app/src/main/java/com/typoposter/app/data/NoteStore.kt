@@ -3,6 +3,7 @@ package com.typoposter.app.data
 import android.content.Context
 import androidx.datastore.core.DataStore
 import androidx.datastore.preferences.core.Preferences
+import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.intPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
@@ -25,7 +26,8 @@ class NoteStore(private val context: Context) {
     companion object Keys {
         val NOTES_JSON = stringPreferencesKey("notes_json")
         val ACTIVE_NOTE_ID = stringPreferencesKey("active_note_id")
-        
+        val COUNTDOWN_REMINDERS_ENABLED = booleanPreferencesKey("countdown_reminders_enabled")
+
         // Legacy keys for migration
         val LEGACY_NOTE_TEXT = stringPreferencesKey("note_text")
         val LEGACY_THEME_INDEX = intPreferencesKey("theme_index")
@@ -60,6 +62,10 @@ class NoteStore(private val context: Context) {
 
     val activeNoteId: Flow<String> = context.dataStore.data.map { prefs ->
         prefs[ACTIVE_NOTE_ID] ?: "default_1"
+    }
+
+    val countdownRemindersEnabled: Flow<Boolean> = context.dataStore.data.map { prefs ->
+        prefs[COUNTDOWN_REMINDERS_ENABLED] ?: true
     }
 
     suspend fun saveNote(updatedNote: Note) {
@@ -98,6 +104,47 @@ class NoteStore(private val context: Context) {
     suspend fun setActiveNoteId(id: String) {
         context.dataStore.edit { prefs ->
             prefs[ACTIVE_NOTE_ID] = id
+        }
+    }
+
+    suspend fun setCountdownRemindersEnabled(enabled: Boolean) {
+        context.dataStore.edit { prefs ->
+            prefs[COUNTDOWN_REMINDERS_ENABLED] = enabled
+        }
+    }
+
+    suspend fun saveAllNotes(allNotes: List<Note>) {
+        val safeNotes = if (allNotes.isEmpty()) {
+            listOf(Note(id = "default_1", title = "Note 1", content = ""))
+        } else {
+            allNotes
+        }
+        persistNotes(safeNotes)
+    }
+
+    suspend fun replaceAllNotes(
+        newNotes: List<Note>,
+        newActiveNoteId: String? = null,
+        remindersEnabled: Boolean? = null,
+    ) {
+        val safeNotes = if (newNotes.isEmpty()) {
+            listOf(Note(id = "default_1", title = "Note 1", content = ""))
+        } else {
+            newNotes
+        }
+        val resolvedActiveId = if (newActiveNoteId != null && safeNotes.any { it.id == newActiveNoteId }) {
+            newActiveNoteId
+        } else {
+            safeNotes.first().id
+        }
+        val array = JSONArray()
+        safeNotes.forEach { array.put(it.toJson()) }
+        context.dataStore.edit { prefs ->
+            prefs[NOTES_JSON] = array.toString()
+            prefs[ACTIVE_NOTE_ID] = resolvedActiveId
+            if (remindersEnabled != null) {
+                prefs[COUNTDOWN_REMINDERS_ENABLED] = remindersEnabled
+            }
         }
     }
 

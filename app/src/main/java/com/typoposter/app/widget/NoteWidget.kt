@@ -18,6 +18,8 @@ import androidx.glance.action.actionParametersOf
 import androidx.glance.action.actionStartActivity
 import androidx.glance.action.clickable
 import androidx.glance.appwidget.*
+import androidx.glance.appwidget.lazy.LazyColumn
+import androidx.glance.appwidget.lazy.itemsIndexed
 import androidx.glance.appwidget.state.getAppWidgetState
 import androidx.glance.appwidget.state.updateAppWidgetState
 import androidx.glance.background
@@ -211,20 +213,22 @@ private fun NoteWidgetContent(
     }
 
     val isPlaceholder = noteText.isBlank()
-
-    // Build true rich Spannable with real BackgroundColorSpan & StyleSpan (no bullet symbols)
-    val spannable = TextFormatHelper.buildSpannableForWidget(
-        rawText = if (isPlaceholder) "Tap to write…" else noteText,
-        theme = theme
+    val openNoteAction = actionStartActivity<MainActivity>(
+        actionParametersOf(
+            NoteWidget.PARAM_NOTE_ID to noteId,
+            NoteWidget.PARAM_ACTION to if (isLocked) "ACTION_UNLOCK" else "ACTION_VIEW"
+        )
     )
 
-    val rv = RemoteViews(context.packageName, R.layout.widget_note_content)
-    rv.setTextViewText(R.id.widget_note_text, spannable)
-    rv.setTextViewTextSize(R.id.widget_note_text, TypedValue.COMPLEX_UNIT_SP, scaledFontSize.value)
-    if (isPlaceholder) {
-        rv.setTextColor(R.id.widget_note_text, theme.textSecondary.toArgb())
+    // Build true rich Spannable with real BackgroundColorSpan & StyleSpan (no bullet symbols)
+    val bodyChunks: List<CharSequence> = if (isLocked) {
+        emptyList()
     } else {
-        rv.setTextColor(R.id.widget_note_text, theme.textPrimary.toArgb())
+        val spannable = TextFormatHelper.buildSpannableForWidget(
+            rawText = if (isPlaceholder) "Tap to write…" else noteText,
+            theme = theme
+        )
+        WidgetTextChunker.sliceIntoChunks(spannable)
     }
 
     Box(
@@ -232,14 +236,7 @@ private fun NoteWidgetContent(
             .fillMaxSize()
             .background(theme.background)
             .cornerRadius(16.dp)
-            .clickable(
-                actionStartActivity<MainActivity>(
-                    actionParametersOf(
-                        NoteWidget.PARAM_NOTE_ID to noteId,
-                        NoteWidget.PARAM_ACTION to if (isLocked) "ACTION_UNLOCK" else "ACTION_VIEW"
-                    )
-                )
-            ),
+            .clickable(openNoteAction),
     ) {
         Column(
             modifier = GlanceModifier
@@ -249,9 +246,11 @@ private fun NoteWidgetContent(
                     vertical = if (size.height >= LARGE.height) 16.dp else 10.dp,
                 ),
         ) {
-            // ── Top header bar inside widget ────────────
+            // ── Pinned Top Header Bar inside widget ────────────
             Row(
-                modifier = GlanceModifier.fillMaxWidth(),
+                modifier = GlanceModifier
+                    .fillMaxWidth()
+                    .clickable(openNoteAction),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 // Accent indicator
@@ -457,12 +456,157 @@ private fun NoteWidgetContent(
                     }
                 }
             } else {
-                // ── Note content with real background highlight & bold/italics ─
-                AndroidRemoteViews(
-                    remoteViews = rv,
-                    modifier = GlanceModifier.fillMaxWidth().defaultWeight()
-                )
+                // ── Scrollable note body (chunked to keep rich spans crisp & smooth) ─
+                LazyColumn(
+                    modifier = GlanceModifier
+                        .fillMaxWidth()
+                        .defaultWeight(),
+                ) {
+                    itemsIndexed(
+                        items = bodyChunks,
+                        itemId = { index, _ -> index.toLong() },
+                    ) { _, chunk ->
+                        val chunkRv = RemoteViews(
+                            context.packageName,
+                            R.layout.widget_note_content
+                        ).apply {
+                            setTextViewText(R.id.widget_note_text, chunk)
+                            setTextViewTextSize(
+                                R.id.widget_note_text,
+                                TypedValue.COMPLEX_UNIT_SP,
+                                scaledFontSize.value
+                            )
+                            setTextColor(
+                                R.id.widget_note_text,
+                                if (isPlaceholder) theme.textSecondary.toArgb()
+                                else theme.textPrimary.toArgb()
+                            )
+                        }
+                        Box(
+                            modifier = GlanceModifier
+                                .fillMaxWidth()
+                                .clickable(openNoteAction),
+                        ) {
+                            AndroidRemoteViews(
+                                remoteViews = chunkRv,
+                                modifier = GlanceModifier.fillMaxWidth(),
+                            )
+                        }
+                    }
+                }
             }
         }
+    }
+}
+
+internal data class TextSliceRange(
+    val start: Int,
+    val endExclusive: Int,
+)
+
+/**
+ * Slices formatted widget note text into vertical paragraph / line-group chunks
+ * so Glance LazyColumn scrolls smoothly while keeping short notes as a single item.
+ */
+internal object WidgetTextChunker {
+    const val DEFAULT_MAX_CHUNK_CHARS = 260
+    const val DEFAULT_MAX_LINES_PER_CHUNK = 6
+
+    fun sliceIntoChunks(
+        text: CharSequence,
+        maxChunkChars: Int = DEFAULT_MAX_CHUNK_CHARS,
+        maxLinesPerChunk: Int = DEFAULT_MAX_LINES_PER_CHUNK,
+    ): List<CharSequence> {
+        return computeChunkRanges(text, maxChunkChars, maxLinesPerChunk)
+            .map { range -> text.subSequence(range.start, range.endExclusive) }
+    }
+
+    fun computeChunkRanges(
+        text: CharSequence,
+        maxChunkChars: Int = DEFAULT_MAX_CHUNK_CHARS,
+        maxLinesPerChunk: Int = DEFAULT_MAX_LINES_PER_CHUNK,
+    ): List<TextSliceRange> {
+        if (text.isEmpty()) return listOf(TextSliceRange(0, 0))
+
+        val lines = mutableListOf<TextSliceRange>()
+        var lineStart = 0
+        for (i in 0 until text.length) {
+            if (text[i] == '\n') {
+                lines.add(TextSliceRange(lineStart, i))
+                lineStart = i + 1
+            }
+        }
+        lines.add(TextSliceRange(lineStart, text.length))
+
+        // Short notes stay as a single unchunked item, visually identical to static layout
+        if (text.length <= maxChunkChars && lines.size <= maxLinesPerChunk) {
+            return listOf(TextSliceRange(0, text.length))
+        }
+
+        val chunks = mutableListOf<TextSliceRange>()
+        var chunkStart = -1
+        var chunkEnd = -1
+        var chunkLines = 0
+
+        fun flushChunk() {
+            if (chunkStart >= 0) {
+                chunks.add(TextSliceRange(chunkStart, chunkEnd))
+                chunkStart = -1
+                chunkEnd = -1
+                chunkLines = 0
+            }
+        }
+
+        for (line in lines) {
+            val lineLen = line.endExclusive - line.start
+            if (lineLen > maxChunkChars) {
+                flushChunk()
+                var pos = line.start
+                while (pos < line.endExclusive) {
+                    val remaining = line.endExclusive - pos
+                    if (remaining <= maxChunkChars) {
+                        chunks.add(TextSliceRange(pos, line.endExclusive))
+                        break
+                    }
+                    val hardEnd = pos + maxChunkChars
+                    var splitAt = -1
+                    val minSplit = pos + (maxChunkChars / 2)
+                    for (j in hardEnd downTo minSplit) {
+                        if (text[j - 1].isWhitespace()) {
+                            splitAt = j - 1
+                            break
+                        }
+                    }
+                    if (splitAt > pos) {
+                        chunks.add(TextSliceRange(pos, splitAt))
+                        pos = splitAt + 1
+                        while (pos < line.endExclusive && text[pos] == ' ') {
+                            pos++
+                        }
+                    } else {
+                        chunks.add(TextSliceRange(pos, hardEnd))
+                        pos = hardEnd
+                    }
+                }
+            } else if (chunkStart == -1) {
+                chunkStart = line.start
+                chunkEnd = line.endExclusive
+                chunkLines = 1
+            } else {
+                val candidateChars = line.endExclusive - chunkStart
+                if (chunkLines + 1 > maxLinesPerChunk || candidateChars > maxChunkChars) {
+                    flushChunk()
+                    chunkStart = line.start
+                    chunkEnd = line.endExclusive
+                    chunkLines = 1
+                } else {
+                    chunkEnd = line.endExclusive
+                    chunkLines += 1
+                }
+            }
+        }
+        flushChunk()
+
+        return chunks
     }
 }

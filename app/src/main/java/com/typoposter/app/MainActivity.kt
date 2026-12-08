@@ -6,6 +6,7 @@ import android.view.WindowManager
 import android.widget.Toast
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -14,12 +15,29 @@ import androidx.compose.runtime.getValue
 import androidx.core.view.WindowCompat
 import androidx.fragment.app.FragmentActivity
 import com.typoposter.app.auth.BiometricHelper
+import com.typoposter.app.data.BackupManager
 import com.typoposter.app.ui.NoteScreen
 import com.typoposter.app.ui.NoteViewModel
 
 class MainActivity : FragmentActivity() {
 
     private val viewModel: NoteViewModel by viewModels()
+
+    private val exportBackupLauncher = registerForActivityResult(
+        ActivityResultContracts.CreateDocument("application/json")
+    ) { uri ->
+        if (uri != null) {
+            viewModel.exportBackupToUri(uri)
+        }
+    }
+
+    private val restoreBackupLauncher = registerForActivityResult(
+        ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri != null) {
+            viewModel.inspectBackupUri(uri)
+        }
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -73,6 +91,17 @@ class MainActivity : FragmentActivity() {
                 onShowRenameDialog = viewModel::showRenameDialog,
                 onUnlockRequested = ::requestUnlockNote,
                 onToggleLockRequested = ::requestToggleLock,
+                onUtilitiesClicked = viewModel::showUtilitiesSheet,
+                onUtilitiesDismissed = viewModel::hideUtilitiesSheet,
+                onToggleReminders = viewModel::setCountdownRemindersEnabled,
+                onExportBackupClicked = { requestExportBackup(uiState.notes.any { it.isLocked }) },
+                onRestoreBackupClicked = {
+                    restoreBackupLauncher.launch(arrayOf("application/json", "text/plain", "*/*"))
+                },
+                onConfirmRestore = viewModel::confirmRestoreBackup,
+                onDismissRestoreDialog = viewModel::dismissRestoreDialog,
+                onClearStatusBanner = viewModel::clearStatusBanner,
+                onNotificationPermissionResult = viewModel::onNotificationPermissionResult,
                 launchWithKeyboard = launchWithKeyboard,
             )
         }
@@ -100,6 +129,24 @@ class MainActivity : FragmentActivity() {
             viewModel.showScanSheet(autoLaunchCamera = true)
         } else if (action == "ACTION_UNLOCK" && !targetNoteId.isNullOrBlank()) {
             requestUnlockNote(targetNoteId)
+        }
+    }
+
+    private fun requestExportBackup(hasLockedNotes: Boolean) {
+        if (hasLockedNotes) {
+            BiometricHelper.authenticate(
+                activity = this,
+                title = "Export Protected Backup",
+                subtitle = "Authenticate to export locked notes",
+                onSuccess = {
+                    exportBackupLauncher.launch(BackupManager.defaultBackupFileName())
+                },
+                onError = { errorMsg ->
+                    Toast.makeText(this, errorMsg, Toast.LENGTH_SHORT).show()
+                }
+            )
+        } else {
+            exportBackupLauncher.launch(BackupManager.defaultBackupFileName())
         }
     }
 

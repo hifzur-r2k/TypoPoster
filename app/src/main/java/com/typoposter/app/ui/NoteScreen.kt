@@ -5,6 +5,7 @@ import android.app.Activity
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
+import android.os.Build
 import android.speech.RecognizerIntent
 import android.util.Log
 import android.widget.Toast
@@ -57,6 +58,7 @@ import com.typoposter.app.R
 import com.typoposter.app.calc.CalcSuggestion
 import com.typoposter.app.calc.SmartCalculatorHelper
 import com.typoposter.app.data.Note
+import com.typoposter.app.data.RestoreMode
 import com.typoposter.app.date.CountdownBadge
 import com.typoposter.app.date.CountdownHelper
 import com.typoposter.app.date.UrgencyTier
@@ -88,6 +90,15 @@ fun NoteScreen(
     onShowRenameDialog: () -> Unit,
     onUnlockRequested: (String) -> Unit = {},
     onToggleLockRequested: (String, Boolean) -> Unit = { _, _ -> },
+    onUtilitiesClicked: () -> Unit = {},
+    onUtilitiesDismissed: () -> Unit = {},
+    onToggleReminders: (Boolean) -> Unit = {},
+    onExportBackupClicked: () -> Unit = {},
+    onRestoreBackupClicked: () -> Unit = {},
+    onConfirmRestore: (RestoreMode) -> Unit = {},
+    onDismissRestoreDialog: () -> Unit = {},
+    onClearStatusBanner: () -> Unit = {},
+    onNotificationPermissionResult: (Boolean) -> Unit = {},
     launchWithKeyboard: Boolean = false,
 ) {
     val theme = uiState.theme
@@ -154,6 +165,56 @@ fun NoteScreen(
     val context = LocalContext.current
     val haptic = LocalHapticFeedback.current
     val coroutineScope = rememberCoroutineScope()
+
+    var hasNotificationPermission by remember {
+        mutableStateOf(
+            Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU ||
+                ContextCompat.checkSelfPermission(
+                    context,
+                    Manifest.permission.POST_NOTIFICATIONS
+                ) == PackageManager.PERMISSION_GRANTED
+        )
+    }
+
+    val notificationPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { isGranted ->
+        hasNotificationPermission = isGranted
+        onNotificationPermissionResult(isGranted)
+    }
+
+    LaunchedEffect(uiState.notificationPermissionTriggerCount) {
+        if (uiState.notificationPermissionTriggerCount > 0 &&
+            Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU
+        ) {
+            val granted = ContextCompat.checkSelfPermission(
+                context,
+                Manifest.permission.POST_NOTIFICATIONS
+            ) == PackageManager.PERMISSION_GRANTED
+            hasNotificationPermission = granted
+            if (!granted) {
+                notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+            }
+        }
+    }
+
+    LaunchedEffect(uiState.isUtilitiesSheetVisible) {
+        if (uiState.isUtilitiesSheetVisible) {
+            hasNotificationPermission = Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU ||
+                ContextCompat.checkSelfPermission(
+                    context,
+                    Manifest.permission.POST_NOTIFICATIONS
+                ) == PackageManager.PERMISSION_GRANTED
+        }
+    }
+
+    LaunchedEffect(uiState.statusBannerMessage) {
+        if (uiState.statusBannerMessage != null) {
+            delay(3500L)
+            onClearStatusBanner()
+        }
+    }
+
     var speechState by remember { mutableStateOf<SpeechState>(SpeechState.Idle) }
     var voiceLanguage by remember { mutableStateOf(VoiceLanguage.ENGLISH) }
     var showAudioPermissionDialog by remember { mutableStateOf(false) }
@@ -839,6 +900,49 @@ fun NoteScreen(
                 }
             }
 
+            // ── Inline Editorial Status Banner (Backup / Reminders) ──
+            AnimatedVisibility(
+                visible = uiState.statusBannerMessage != null,
+                enter = fadeIn(tween(180)) + slideInVertically(tween(180)) { it / 2 },
+                exit = fadeOut(tween(150)) + slideOutVertically(tween(150)) { it / 2 },
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(bottom = 8.dp),
+            ) {
+                val msg = uiState.statusBannerMessage
+                if (msg != null) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(theme.surfaceVariant.copy(alpha = 0.94f))
+                            .border(
+                                1.dp,
+                                accentColor.value.copy(alpha = 0.45f),
+                                RoundedCornerShape(12.dp)
+                            )
+                            .clickable(onClick = onClearStatusBanner)
+                            .padding(horizontal = 14.dp, vertical = 9.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(6.dp)
+                                .clip(CircleShape)
+                                .background(accentColor.value)
+                        )
+                        Text(
+                            text = msg,
+                            color = textColor.value,
+                            fontSize = 12.sp,
+                            fontFamily = theme.bodyFont,
+                            modifier = Modifier.weight(1f),
+                        )
+                    }
+                }
+            }
+
             // ── Bottom status ───────────────────────────
             Row(
                 modifier = Modifier
@@ -855,14 +959,46 @@ fun NoteScreen(
                     letterSpacing = 1.sp,
                 )
 
-                Text(
-                    text = theme.name.uppercase(),
-                    color = secondaryColor.value.copy(alpha = 0.35f),
-                    fontSize = 11.sp,
-                    fontFamily = theme.headerFont,
-                    fontWeight = FontWeight.Medium,
-                    letterSpacing = 1.5.sp,
-                )
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    Text(
+                        text = theme.name.uppercase(),
+                        color = secondaryColor.value.copy(alpha = 0.35f),
+                        fontSize = 11.sp,
+                        fontFamily = theme.headerFont,
+                        fontWeight = FontWeight.Medium,
+                        letterSpacing = 1.5.sp,
+                    )
+
+                    // Minimalist 3-dot utility menu trigger (zero header clutter)
+                    Row(
+                        modifier = Modifier
+                            .height(26.dp)
+                            .clip(RoundedCornerShape(13.dp))
+                            .clickable(
+                                indication = null,
+                                interactionSource = remember { MutableInteractionSource() },
+                                onClick = {
+                                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                    onUtilitiesClicked()
+                                },
+                            )
+                            .padding(horizontal = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(3.dp),
+                    ) {
+                        repeat(3) {
+                            Box(
+                                modifier = Modifier
+                                    .size(3.dp)
+                                    .clip(CircleShape)
+                                    .background(secondaryColor.value.copy(alpha = 0.45f))
+                            )
+                        }
+                    }
+                }
             }
         }
 
@@ -873,6 +1009,33 @@ fun NoteScreen(
                 activeTheme = theme,
                 onThemeSelected = onThemeSelected,
                 onDismiss = onThemeSheetDismissed,
+            )
+        }
+
+        // ── Minimalist Utilities Sheet (Reminders & Backup) ─
+        if (uiState.isUtilitiesSheetVisible) {
+            UtilitiesSheet(
+                theme = theme,
+                remindersEnabled = uiState.countdownRemindersEnabled,
+                scheduledReminderCount = uiState.scheduledReminderCount,
+                hasNotificationPermission = hasNotificationPermission,
+                hasLockedNotes = uiState.notes.any { it.isLocked },
+                totalNotesCount = uiState.notes.size,
+                onToggleReminders = onToggleReminders,
+                onExportBackup = onExportBackupClicked,
+                onRestoreBackup = onRestoreBackupClicked,
+                onDismiss = onUtilitiesDismissed,
+            )
+        }
+
+        // ── Restore Backup Confirmation Dialog ──────────
+        val pendingRestore = uiState.pendingRestoreBackup
+        if (pendingRestore != null) {
+            RestoreBackupDialog(
+                payload = pendingRestore,
+                theme = theme,
+                onConfirmRestore = onConfirmRestore,
+                onDismiss = onDismissRestoreDialog,
             )
         }
 

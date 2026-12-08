@@ -343,4 +343,30 @@ class CountdownHelperTest {
         assertEquals(1, deadlineBadges.size)
         assertEquals("@tomorrow", deadlineBadges[0].tag)
     }
+
+    @Test
+    fun testFlexibleSpacingAndMonthEndClamping() {
+        val decToday = LocalDate.of(2026, 12, 8)
+        val text = "Pay @ 30 dec, renew @3jan, tax @24mar, leap @30feb, apr @31apr"
+        val badges = CountdownHelper.parseAll(text, decToday)
+
+        assertEquals(5, badges.size)
+
+        // @ 30 dec -> 2026-12-30
+        assertEquals(LocalDate.of(2026, 12, 30), badges[0].targetDate)
+        // @3jan -> rolled over to 2027-01-03 (>30 days past in 2026)
+        assertEquals(LocalDate.of(2027, 1, 3), badges[1].targetDate)
+        // @24mar -> rolled over to 2027-03-24
+        assertEquals(LocalDate.of(2027, 3, 24), badges[2].targetDate)
+        // @30feb -> clamped to 2027-02-28 (non-leap 2027) without crashing
+        assertEquals(LocalDate.of(2027, 2, 28), badges[3].targetDate)
+        // @31apr -> clamped to 2027-04-30
+        assertEquals(LocalDate.of(2027, 4, 30), badges[4].targetDate)
+
+        // Leap year clamping: @30feb when next year is 2028 (leap year) -> 2028-02-29
+        val late2027 = LocalDate.of(2027, 12, 8)
+        val leapClamped = CountdownHelper.parseAll("Due @30feb", late2027)
+        assertEquals(1, leapClamped.size)
+        assertEquals(LocalDate.of(2028, 2, 29), leapClamped[0].targetDate)
+    }
 }

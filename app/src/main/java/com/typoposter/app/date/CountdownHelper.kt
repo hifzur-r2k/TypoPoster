@@ -4,6 +4,7 @@ import java.time.LocalDate
 import java.time.LocalDateTime
 import java.time.LocalTime
 import java.time.Year
+import java.time.YearMonth
 import java.time.temporal.ChronoUnit
 
 /**
@@ -51,9 +52,9 @@ object CountdownHelper {
     private const val MONTHS_REGEX_STR =
         "Jan(?:uary)?|Feb(?:ruary)?|Mar(?:ch)?|Apr(?:il)?|May|Jun(?:e)?|Jul(?:y)?|Aug(?:ust)?|Sep(?:t|tember)?|Oct(?:ober)?|Nov(?:ember)?|Dec(?:ember)?"
 
-    // Boundary guards: preceded by start of string, whitespace, or opening punctuation;
-    // followed by end of string, whitespace, or closing punctuation.
-    private const val PREFIX_GUARD = "(?<=^|[\\s(\\[\"'])@"
+    // Boundary guards: preceded by start of string, whitespace, or opening punctuation
+    // with optional horizontal whitespace after '@'; followed by end of string, whitespace, or closing punctuation.
+    private const val PREFIX_GUARD = "(?<=^|[\\s(\\[\"'])@[ \\t]*"
     private const val SUFFIX_GUARD = "(?=$|[\\s,.;:!?\\)\\]\"'])"
 
     // 1. Relative: @today, @tomorrow, @yesterday
@@ -68,15 +69,15 @@ object CountdownHelper {
         RegexOption.IGNORE_CASE
     )
 
-    // 3. Month Day [Year]: @Nov 30, @November 30, @Nov 30, 2026, @Nov 30th 2026
+    // 3. Month Day [Year]: @Nov 30, @Nov30, @November 30, @Nov 30, 2026, @Nov 30th 2026
     private val REGEX_MONTH_DAY = Regex(
-        "$PREFIX_GUARD($MONTHS_REGEX_STR)\\s+(\\d{1,2})(?:st|nd|rd|th)?(?:[-,\\s]\\s*(\\d{4}))?$SUFFIX_GUARD",
+        "$PREFIX_GUARD($MONTHS_REGEX_STR)[ \\t]*(\\d{1,2})(?:st|nd|rd|th)?(?:[-, \\t][ \\t]*(\\d{4}))?$SUFFIX_GUARD",
         RegexOption.IGNORE_CASE
     )
 
-    // 4. Day Month [Year]: @30 Nov, @30 November, @30th Nov, @25 Dec 2026
+    // 4. Day Month [Year]: @30 Nov, @3jan, @ 30 dec, @30th Nov, @25 Dec 2026
     private val REGEX_DAY_MONTH = Regex(
-        "$PREFIX_GUARD(\\d{1,2})(?:st|nd|rd|th)?\\s+($MONTHS_REGEX_STR)(?:[-,\\s]\\s*(\\d{4}))?$SUFFIX_GUARD",
+        "$PREFIX_GUARD(\\d{1,2})(?:st|nd|rd|th)?[ \\t]*($MONTHS_REGEX_STR)(?:[-, \\t][ \\t]*(\\d{4}))?$SUFFIX_GUARD",
         RegexOption.IGNORE_CASE
     )
 
@@ -480,7 +481,8 @@ object CountdownHelper {
 
         if (year != null) {
             return try {
-                LocalDate.of(year, month, day)
+                val maxDay = YearMonth.of(year, month).lengthOfMonth()
+                LocalDate.of(year, month, day.coerceAtMost(maxDay))
             } catch (e: Exception) {
                 null
             }
@@ -499,7 +501,8 @@ object CountdownHelper {
         }
 
         val candDate = try {
-            LocalDate.of(today.year, month, day)
+            val maxDayThisYear = YearMonth.of(today.year, month).lengthOfMonth()
+            LocalDate.of(today.year, month, day.coerceAtMost(maxDayThisYear))
         } catch (e: Exception) {
             return null
         }
@@ -507,7 +510,9 @@ object CountdownHelper {
         val diff = ChronoUnit.DAYS.between(today, candDate)
         return if (diff < -30) {
             try {
-                LocalDate.of(today.year + 1, month, day)
+                val nextYear = today.year + 1
+                val maxDayNextYear = YearMonth.of(nextYear, month).lengthOfMonth()
+                LocalDate.of(nextYear, month, day.coerceAtMost(maxDayNextYear))
             } catch (e: Exception) {
                 null
             }
