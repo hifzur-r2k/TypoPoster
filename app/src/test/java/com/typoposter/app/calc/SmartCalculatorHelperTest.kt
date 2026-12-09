@@ -188,14 +188,16 @@ class SmartCalculatorHelperTest {
     }
 
     @Test
-    fun testAutoSumBlankLineBoundary() {
+    fun testAutoSumTotalBoundaryAndBlankLines() {
         val doc = """
             Previous Section
             100
             200
-            
+            Total: 300
+
             Current Section
             • 50
+
             • 60
             /sum
         """.trimIndent()
@@ -205,9 +207,40 @@ class SmartCalculatorHelperTest {
         val sug = SmartCalculatorHelper.detectCalcSuggestion(value)
         assertNotNull(sug)
         val sumSug = sug as CalcSuggestion.AutoSum
-        // Only 50 and 60 should be summed because of the blank line
+        // Stops at "Total: 300" so earlier 100+200+300 are not double-counted, while traversing blank lines
         assertEquals(2, sumSug.count)
         assertEquals("110", sumSug.formattedTotal)
+    }
+
+    @Test
+    fun testAutoSumHardenedRealWorldNoiseFilteringAndCurrency() {
+        val doc = """
+            1. 2VR tripathi 900 @5 feb
+            11. A4 size paper 1 bundle 240
+            13. Surajnath Sir 300 @ 30 dec
+            19. cake+plates+ketchup 1100
+            ~~paid 500~~
+            Call 9876543210
+            /sum
+        """.trimIndent()
+
+        val cursor = doc.indexOf("/sum") + 4
+        val value = TextFieldValue(doc, TextRange(cursor))
+        val sug = SmartCalculatorHelper.detectCalcSuggestion(value) as? CalcSuggestion.AutoSum
+        assertNotNull(sug)
+        assertEquals(4, sug!!.count)
+        assertEquals("2,540", sug.formattedTotal)
+
+        // Currency preservation for ₹ and live selection sum
+        val rupeeSelection = """
+            1. 2VR tripathi ₹900 @5 feb
+            11. A4 size paper 1 bundle ₹240
+            ~~paid ₹500~~
+        """.trimIndent()
+        val selSum = SmartCalculatorHelper.sumTextSelection(rupeeSelection)
+        assertNotNull(selSum)
+        assertEquals(2, selSum!!.count)
+        assertEquals("₹1,140", selSum.formattedTotal)
     }
 
     @Test

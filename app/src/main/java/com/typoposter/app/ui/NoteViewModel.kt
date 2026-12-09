@@ -19,6 +19,7 @@ import com.typoposter.app.data.NoteUndoManager
 import com.typoposter.app.data.RestoreMode
 import com.typoposter.app.data.TextSnapshot
 import com.typoposter.app.date.CountdownReminderCalculator
+import com.typoposter.app.date.NoteDateSorter
 import com.typoposter.app.notifications.CountdownScheduler
 import com.typoposter.app.theme.PosterTheme
 import com.typoposter.app.theme.ThemeEngine
@@ -291,6 +292,85 @@ class NoteViewModel(application: Application) : AndroidViewModel(application) {
             CountdownScheduler.scheduleForNote(
                 context = getApplication(),
                 note = current,
+                remindersEnabled = _uiState.value.countdownRemindersEnabled,
+            )
+        }
+    }
+
+    fun sortActiveNoteByNearestDate() {
+        val state = _uiState.value
+        if (!state.isCurrentNoteUnlocked) {
+            _uiState.update {
+                it.copy(
+                    isUtilitiesSheetVisible = false,
+                    statusBannerMessage = "Unlock private note before sorting",
+                )
+            }
+            return
+        }
+
+        val active = state.activeNote
+        val result = NoteDateSorter.sortByNearestDate(active.content)
+        if (result.datedCount < 2) {
+            _uiState.update {
+                it.copy(
+                    isUtilitiesSheetVisible = false,
+                    statusBannerMessage = "Add 2+ @dates to sort",
+                )
+            }
+            return
+        }
+        if (!result.changed) {
+            _uiState.update {
+                it.copy(
+                    isUtilitiesSheetVisible = false,
+                    statusBannerMessage = "Already sorted by nearest date",
+                )
+            }
+            return
+        }
+
+        undoManager.ensureInitialized(active.id, active.content)
+        undoManager.recordEdit(
+            noteId = active.id,
+            newText = result.sortedText,
+            selectionStart = 0,
+            selectionEnd = 0,
+            forceDiscrete = true,
+        )
+
+        val updated = active.copy(
+            content = result.sortedText,
+            updatedAt = System.currentTimeMillis(),
+        )
+        val nonce = ++snapshotEventCounter
+        val snapshot = TextSnapshot(result.sortedText, 0, 0)
+
+        _uiState.update { cur ->
+            val updatedNotes = cur.notes.map { if (it.id == updated.id) updated else it }
+            val reminderCount = CountdownScheduler.countSchedulableNotes(
+                notes = updatedNotes,
+                remindersEnabled = cur.countdownRemindersEnabled,
+            )
+            cur.copy(
+                activeNote = updated,
+                notes = updatedNotes,
+                scheduledReminderCount = reminderCount,
+                canUndo = undoManager.canUndo(updated.id),
+                canRedo = undoManager.canRedo(updated.id),
+                pendingEditorSnapshot = EditorSnapshotEvent(nonce, updated.id, snapshot),
+                isUtilitiesSheetVisible = false,
+                statusBannerMessage = "Sorted ${result.datedCount} dated items",
+            )
+        }
+
+        saveTextJob?.cancel()
+        saveTextJob = viewModelScope.launch {
+            store.saveNote(updated)
+            NoteWidget.updateWidgetForNote(getApplication(), updated)
+            CountdownScheduler.scheduleForNote(
+                context = getApplication(),
+                note = updated,
                 remindersEnabled = _uiState.value.countdownRemindersEnabled,
             )
         }

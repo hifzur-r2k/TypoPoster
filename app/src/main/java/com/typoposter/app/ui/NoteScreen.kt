@@ -51,10 +51,12 @@ import androidx.compose.ui.input.key.isShiftPressed
 import androidx.compose.ui.input.key.key
 import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.type
+import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontStyle
@@ -106,6 +108,8 @@ fun NoteScreen(
     onToggleLockRequested: (String, Boolean) -> Unit = { _, _ -> },
     onUtilitiesClicked: () -> Unit = {},
     onUtilitiesDismissed: () -> Unit = {},
+    onSortByDateClicked: () -> Unit = {},
+    onShowStatusBanner: (String) -> Unit = {},
     onSearchClicked: () -> Unit = {},
     onSearchDismissed: () -> Unit = {},
     onToggleReminders: (Boolean) -> Unit = {},
@@ -198,7 +202,29 @@ fun NoteScreen(
         SmartCalculatorHelper.detectCalcSuggestion(textFieldValue)
     }
 
+    // Live Selection Sum for unlocked note selections containing valid amounts
+    val selectionSum = remember(
+        textFieldValue.text,
+        textFieldValue.selection,
+        activeNote.isLocked,
+        uiState.isCurrentNoteUnlocked,
+    ) {
+        if (activeNote.isLocked && !uiState.isCurrentNoteUnlocked) {
+            null
+        } else {
+            val sel = textFieldValue.selection
+            if (sel.collapsed) {
+                null
+            } else {
+                val start = sel.min.coerceIn(0, textFieldValue.text.length)
+                val end = sel.max.coerceIn(0, textFieldValue.text.length)
+                SmartCalculatorHelper.sumTextSelection(textFieldValue.text.substring(start, end))
+            }
+        }
+    }
+
     val context = LocalContext.current
+    val clipboardManager = LocalClipboardManager.current
     val haptic = LocalHapticFeedback.current
     val coroutineScope = rememberCoroutineScope()
 
@@ -1148,13 +1174,54 @@ fun NoteScreen(
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                Text(
-                    text = "${activeNote.content.length} chars",
-                    color = secondaryColor.value.copy(alpha = 0.35f),
-                    fontSize = 11.sp,
-                    fontFamily = theme.bodyFont,
-                    letterSpacing = 1.sp,
-                )
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Text(
+                        text = "${activeNote.content.length} chars",
+                        color = secondaryColor.value.copy(alpha = 0.35f),
+                        fontSize = 11.sp,
+                        fontFamily = theme.bodyFont,
+                        letterSpacing = 1.sp,
+                    )
+
+                    AnimatedVisibility(
+                        visible = selectionSum != null,
+                        enter = fadeIn(tween(150)),
+                        exit = fadeOut(tween(150)),
+                    ) {
+                        selectionSum?.let { sumResult ->
+                            Row(
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(999.dp))
+                                    .background(accentColor.value.copy(alpha = 0.10f))
+                                    .border(
+                                        0.75.dp,
+                                        accentColor.value.copy(alpha = 0.35f),
+                                        RoundedCornerShape(999.dp),
+                                    )
+                                    .clickable {
+                                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                        clipboardManager.setText(AnnotatedString(sumResult.formattedTotal))
+                                        onShowStatusBanner("Copied ${sumResult.formattedTotal}")
+                                    }
+                                    .padding(horizontal = 8.dp, vertical = 2.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Text(
+                                    text = "∑ ${sumResult.formattedTotal}",
+                                    color = accentColor.value,
+                                    fontSize = 11.sp,
+                                    fontFamily = theme.headerFont,
+                                    fontWeight = FontWeight.Medium,
+                                    letterSpacing = 0.4.sp,
+                                    maxLines = 1,
+                                )
+                            }
+                        }
+                    }
+                }
 
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
@@ -1217,7 +1284,9 @@ fun NoteScreen(
                 scheduledReminderCount = uiState.scheduledReminderCount,
                 hasNotificationPermission = hasNotificationPermission,
                 hasLockedNotes = uiState.notes.any { it.isLocked },
+                isActiveNoteLocked = activeNote.isLocked && !uiState.isCurrentNoteUnlocked,
                 totalNotesCount = uiState.notes.size,
+                onSortByDate = onSortByDateClicked,
                 onToggleReminders = onToggleReminders,
                 onExportBackup = onExportBackupClicked,
                 onRestoreBackup = onRestoreBackupClicked,

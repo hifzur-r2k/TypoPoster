@@ -32,7 +32,9 @@ fun UtilitiesSheet(
     scheduledReminderCount: Int,
     hasNotificationPermission: Boolean,
     hasLockedNotes: Boolean,
+    isActiveNoteLocked: Boolean = false,
     totalNotesCount: Int,
+    onSortByDate: () -> Unit = {},
     onToggleReminders: (Boolean) -> Unit,
     onExportBackup: () -> Unit,
     onRestoreBackup: () -> Unit,
@@ -72,7 +74,26 @@ fun UtilitiesSheet(
                 modifier = Modifier.padding(bottom = 18.dp),
             )
 
-            // ── 1. Countdown Reminders Toggle ──────────────
+            // ── 1. Sort Active Note by Nearest Date ────────
+            UtilityActionCard(
+                title = "Sort by Nearest Date",
+                subtitle = if (isActiveNoteLocked) {
+                    "Unlock private note to sort"
+                } else {
+                    "Order @date lines soonest-first & keep completed below"
+                },
+                badgeText = if (isActiveNoteLocked) "LOCKED" else "SORT",
+                enabled = !isActiveNoteLocked,
+                theme = theme,
+                onClick = {
+                    tick()
+                    onSortByDate()
+                }
+            )
+
+            Spacer(modifier = Modifier.height(12.dp))
+
+            // ── 2. Countdown Reminders Toggle ──────────────
             val reminderSubtitle = when {
                 !remindersEnabled -> "Off • Offline @date / @time alerts paused"
                 !hasNotificationPermission -> "Notification permission required on Android 13+"
@@ -182,26 +203,27 @@ private fun UtilityActionCard(
     subtitle: String,
     badgeText: String,
     theme: PosterTheme,
+    enabled: Boolean = true,
     onClick: () -> Unit,
 ) {
     Row(
         modifier = Modifier
             .fillMaxWidth()
             .clip(RoundedCornerShape(14.dp))
-            .background(theme.background)
+            .background(theme.background.copy(alpha = if (enabled) 1f else 0.55f))
             .border(
                 width = 1.dp,
-                color = theme.textSecondary.copy(alpha = 0.14f),
+                color = theme.textSecondary.copy(alpha = if (enabled) 0.14f else 0.08f),
                 shape = RoundedCornerShape(14.dp),
             )
-            .clickable(onClick = onClick)
+            .clickable(enabled = enabled, onClick = onClick)
             .padding(horizontal = 16.dp, vertical = 14.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Column(modifier = Modifier.weight(1f)) {
             Text(
                 text = title,
-                color = theme.textPrimary,
+                color = theme.textPrimary.copy(alpha = if (enabled) 1f else 0.45f),
                 fontFamily = theme.headerFont,
                 fontWeight = FontWeight.SemiBold,
                 fontSize = 15.sp,
@@ -209,7 +231,7 @@ private fun UtilityActionCard(
             Spacer(modifier = Modifier.height(3.dp))
             Text(
                 text = subtitle,
-                color = theme.textSecondary,
+                color = theme.textSecondary.copy(alpha = if (enabled) 1f else 0.45f),
                 fontFamily = theme.bodyFont,
                 fontSize = 11.5.sp,
             )
@@ -219,7 +241,7 @@ private fun UtilityActionCard(
 
         Text(
             text = badgeText,
-            color = theme.accent,
+            color = theme.accent.copy(alpha = if (enabled) 1f else 0.4f),
             fontSize = 10.sp,
             fontWeight = FontWeight.Bold,
             letterSpacing = 1.2.sp,

@@ -2,12 +2,19 @@ package com.typoposter.app.calc
 
 import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.input.TextFieldValue
+import com.typoposter.app.date.CountdownHelper
 import java.math.BigDecimal
 import java.math.MathContext
 import java.math.RoundingMode
 import java.text.DecimalFormat
 import java.text.NumberFormat
 import java.util.Locale
+
+data class SelectionSum(
+    val count: Int,
+    val total: BigDecimal,
+    val formattedTotal: String,
+)
 
 /**
  * Result suggestions produced by the Inline Smart Calculator.
@@ -205,6 +212,20 @@ object SmartCalculatorHelper {
     //  Auto-Sum Trigger (/sum)
     // ─────────────────────────────────────────────────────────────
 
+    private val SUMMARY_LINE_REGEX = Regex(
+        """^\s*(?:[*_~`]*)(?:total|sum|subtotal|grand\s*total)\s*[:=]|^\s*∑\b|^\s*=\s*[-+]?[0-9₹$€£¥]""",
+        RegexOption.IGNORE_CASE,
+    )
+    private val STRIKETHROUGH_REGEX = Regex("""~~.*?~~""")
+    private val LEADING_LIST_INDEX_REGEX = Regex("""^\s*(?:[•\-\~—]|\[\s*[xX ]?\s*\]|\d{1,3}[.)])\s+""")
+    private val ALPHANUM_CODE_REGEX = Regex("""\b(?=[a-zA-Z0-9]*[a-zA-Z])(?=[a-zA-Z0-9]*\d)[a-zA-Z0-9]+\b""")
+    private val QUANTITY_UNIT_REGEX = Regex(
+        """(?i)\b\d+(?:\.\d+)?\s*(?:bundles?|pcs?|pieces?|kgs?|grams?|gms?|g|bags?|nos?|units?|box(?:es)?|packs?|packets?|pkts?|ltrs?|liters?|litres?|ml|bottles?|btls?|sets?|pairs?|dozens?|dz|rolls?|sheets?|meters?|mtrs?|m|ft|inch(?:es)?|months?|mos?|yrs?|years?|days?|hrs?|hours?|mins?|minutes?)\b"""
+    )
+    private val INTL_PHONE_REGEX = Regex("""\+\d{1,3}[\s-]?\d{4,}(?:[\s-]?\d{3,})+""")
+    private val SPLIT_PHONE_REGEX = Regex("""(?<!\d)\d{5}[\s-]\d{5}(?!\d)""")
+    private val LONG_DIGITS_REGEX = Regex("""(?<!\d)\d{10,}(?!\d)""")
+
     private fun checkAutoSum(
         fullDocText: String,
         lineStart: Int,
@@ -219,33 +240,38 @@ object SmartCalculatorHelper {
         val replaceStart = lineStart + sumRelStart
         val replaceEnd = lineStart + sumRelEnd
 
-        // Scan lines above lineStart
+        // Scan lines above lineStart until previous Total:/Sum: boundary or # heading (or top of note)
         val textBeforeLine = fullDocText.substring(0, lineStart)
         val linesAbove = textBeforeLine.lines().let {
             if (it.isNotEmpty() && it.last().isEmpty()) it.dropLast(1) else it
         }
 
         val extractedNumbers = mutableListOf<BigDecimal>()
+        var hasRupee = false
 
         for (i in linesAbove.indices.reversed()) {
             val line = linesAbove[i].trim()
+            if (line.isEmpty()) continue
 
-            // Stop condition 1: Blank line
-            if (line.isEmpty()) break
-
-            // Stop condition 2: Markdown heading (# Heading, ## Heading)
+            // Stop condition 1: Markdown heading (# Heading, ## Heading)
             if (line.startsWith("#")) break
+
+            // Stop condition 2: Previous summary/total line (prevents double counting across sections)
+            if (isSummaryLine(line)) break
 
             val num = extractNumberFromLine(line)
             if (num != null) {
                 extractedNumbers.add(num)
+                if (line.contains('₹')) {
+                    hasRupee = true
+                }
             }
         }
 
         if (extractedNumbers.isEmpty()) return null
 
         val total = extractedNumbers.fold(BigDecimal.ZERO) { acc, n -> acc.add(n, mathContext) }
-        val formatted = formatResult(total)
+        val formatted = (if (hasRupee) "₹" else "") + formatResult(total)
 
         // If line is standalone "/sum" (possibly with whitespace), replace the full line cleanly
         val isStandalone = lineText.trim().equals("/sum", ignoreCase = true)
@@ -261,14 +287,92 @@ object SmartCalculatorHelper {
     }
 
     /**
-     * Extracts a numeric value from a line for auto-summing.
+     * Computes live sum across a selected text snippet without modifying document state.
+     */
+    fun sumTextSelection(selectedText: String): SelectionSum? {
+        if (selectedText.isBlank()) return null
+
+        var count = 0
+        var total = BigDecimal.ZERO
+        var hasRupee = false
+
+        for (rawLine in selectedText.lines()) {
+            val trimmed = rawLine.trim()
+            if (trimmed.isEmpty() || isSummaryLine(trimmed)) continue
+
+            val num = extractNumberFromLine(trimmed)
+            if (num != null) {
+                total = total.add(num, mathContext)
+                count++
+                if (trimmed.contains('₹')) {
+                    hasRupee = true
+                }
+            }
+        }
+
+        if (count == 0) return null
+        val formatted = (if (hasRupee) "₹" else "") + formatResult(total)
+        return SelectionSum(count = count, total = total, formattedTotal = formatted)
+    }
+
+    fun isSummaryLine(rawLine: String): Boolean {
+        val cleaned = rawLine.trim()
+            .replace("**", "")
+            .replace("*", "")
+            .replace(Regex("""\[/?h[1-5]\]"""), "")
+            .trim()
+        return SUMMARY_LINE_REGEX.containsMatchIn(cleaned)
+    }
+
+    /**
+     * Extracts a numeric value from a line for auto-summing, ignoring noise tokens:
+     * - summary/output lines (Total:, Sum:, = ..., ∑ ...)
+     * - struck-through items (~~...~~)
+     * - @date / @time tags
+     * - leading list indices (1., 11., •, -)
+     * - 10+ digit phone/account numbers
+     * - quantity + unit phrases (1 bundle, 3 kg, etc.)
+     * - alphanumeric codes (2VR, A4, ID123)
      */
     fun extractNumberFromLine(rawLine: String): BigDecimal? {
         var line = rawLine.trim()
+        if (line.isEmpty() || isSummaryLine(line)) return null
+
+        // Exclude struck-through items/spans
+        line = line.replace(STRIKETHROUGH_REGEX, "").trim()
         if (line.isEmpty()) return null
 
         // Strip formatting tags
         line = line.replace("**", "").replace("*", "").replace(Regex("""\[/?h[1-5]\]"""), "").trim()
+        if (line.isEmpty()) return null
+
+        // Strip @date / @time tokens using shared CountdownHelper parser
+        val dateBadges = CountdownHelper.parseAll(line)
+        if (dateBadges.isNotEmpty()) {
+            for (badge in dateBadges.sortedByDescending { it.tag.length }) {
+                line = line.replace(badge.tag, " ", ignoreCase = true)
+            }
+            line = line.trim()
+        }
+
+        // Strip leading list indices / bullets (e.g. "11. ", "• ", "- ")
+        line = line.replace(LEADING_LIST_INDEX_REGEX, "").trim()
+        if (line.isEmpty()) return null
+
+        // Strip phone numbers (10+ contiguous digits or formatted phone numbers)
+        line = line
+            .replace(INTL_PHONE_REGEX, " ")
+            .replace(SPLIT_PHONE_REGEX, " ")
+            .replace(LONG_DIGITS_REGEX, " ")
+            .trim()
+
+        // Strip quantity + unit phrases (e.g. "1 bundle", "2 pcs", "3 kg")
+        line = line.replace(QUANTITY_UNIT_REGEX, " ").trim()
+
+        // Strip alphanumeric codes where digits touch letters (e.g. "2VR", "A4", "ID123")
+        line = line.replace(ALPHANUM_CODE_REGEX, " ").trim()
+
+        if (line.isEmpty()) return null
 
         // If line has an inline math result (e.g. "Coffee: 4 + 2 = 6"), take the value after '='
         if (line.contains("=")) {
@@ -277,17 +381,12 @@ object SmartCalculatorHelper {
             if (parsed != null) return parsed
         }
 
-        // If line has a colon (e.g. "Rent: $1,200" or "• Flight: 450"), take portion after colon
+        // If line has a colon (e.g. "Rent: $1,200" or "• Flight: $450"), take portion after colon
         if (line.contains(":")) {
             val afterColon = line.substringAfterLast(':').trim()
             val parsed = parseSingleNumber(afterColon)
             if (parsed != null) return parsed
         }
-
-        // Strip list bullets (e.g. "• 150", "- 200", "1. 300")
-        val withoutBullet = line.replace(Regex("""^([\s]*[•\-\*~—]|\[\s*\]|[0-9]{1,3}[.)])\s+"""), "").trim()
-        val parsedBullet = parseSingleNumber(withoutBullet)
-        if (parsedBullet != null) return parsedBullet
 
         return parseSingleNumber(line)
     }
